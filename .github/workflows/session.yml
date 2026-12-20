@@ -4,8 +4,8 @@ on:
     inputs:
       callback_url: { description: "Panel callback URL", required: true }
       session_token: { description: "Per-session token", required: true }
-      os: { description: "android, windows, linux, atau macos", default: "android" }
-      runner: { description: "Label runner (windows/linux/macos)", default: "ubuntu-latest" }
+      os: { description: "android, windows, atau linux", default: "android" }
+      runner: { description: "Label runner (windows/linux)", default: "ubuntu-latest" }
       minutes: { description: "Session length (max 340)", default: "300" }
       vnc_port: { description: "Port tetap bore.pub (0 = acak)", default: "0" }
       tunnel_hosts: { description: "Server bore, dipisah spasi (kosong = bore.pub, lalu serveo.net)", default: "" }
@@ -94,19 +94,3 @@ jobs:
           TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
         run: ./scripts/windows.ps1
 
-  macos:
-    if: ${{ inputs.os == 'macos' }}
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v5
-      - name: Mask session token
-        run: echo "::add-mask::${{ inputs.session_token }}"
-      - name: Run macOS session
-        env:
-          CALLBACK_URL: ${{ inputs.callback_url }}
-          SESSION_TOKEN: ${{ inputs.session_token }}
-          SESSION_MINUTES: ${{ inputs.minutes }}
-          VNC_PORT: ${{ inputs.vnc_port }}
-          TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
-        run: bash scripts/macos.sh
