@@ -109,7 +109,7 @@ function Add-TunLog($label, $file) {
   $script:tunLog += "${label}: $t; "
 }
 
-# Cadangan lewat OpenSSH tanpa akun (serveo.net, pinggy.io). Mengembalikan @{proc; host; port}.
+# Cadangan lewat OpenSSH tanpa akun (serveo.net). Mengembalikan @{proc; host; port}.
 function Invoke-SshOnce($label, $re, $sshArgs) {
   $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
   if (-not $ssh) { $script:tunLog += "${label}: ssh tidak ada; "; return $null }
@@ -129,7 +129,7 @@ function Invoke-SshOnce($label, $re, $sshArgs) {
   return $null
 }
 
-# Tiap server di TUNNEL_HOSTS dicoba (port tetap dulu, lalu acak). Kalau gagal: serveo.net, lalu pinggy.io.
+# Tiap server di TUNNEL_HOSTS dicoba (port tetap dulu, lalu acak). Kalau gagal: serveo.net.
 function Start-Bore {
   $r = $null; $script:tunLog = ''
   try { Install-Bore } catch { $script:tunLog += 'bore: gagal unduh; ' }
@@ -149,7 +149,6 @@ function Start-Bore {
   if (-not $r) {
     $rp = Get-Random -Minimum 20000 -Maximum 60000
     $s = Invoke-SshOnce 'serveo' '(serveo\.net):(\d+)' @('-R',"${rp}:127.0.0.1:3389",'serveo.net')
-    if (-not $s) { $s = Invoke-SshOnce 'pinggy' 'tcp://([a-z0-9.-]+):(\d+)' @('-tt','-p','443','-R','0:127.0.0.1:3389','tcp@a.pinggy.io') }
     if ($s) { $script:tunHost = $s.host; $r = @{ proc = $s.proc; port = $s.port } }
   }
   if ($r) {
