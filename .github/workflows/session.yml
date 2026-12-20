@@ -1,0 +1,112 @@
+name: VictOS Session
+on:
+  workflow_dispatch:
+    inputs:
+      callback_url: { description: "Panel callback URL", required: true }
+      session_token: { description: "Per-session token", required: true }
+      os: { description: "android, windows, linux, atau macos", default: "android" }
+      runner: { description: "Label runner (windows/linux/macos)", default: "ubuntu-latest" }
+      minutes: { description: "Session length (max 340)", default: "300" }
+      vnc_port: { description: "Port tetap bore.pub (0 = acak)", default: "0" }
+      tunnel_hosts: { description: "Server bore, dipisah spasi (kosong = bore.pub, lalu serveo.net)", default: "" }
+      api_level: { description: "Android API level", default: "34" }
+      target: { description: "google_apis atau playstore", default: "playstore" }
+      profile: { description: "Device profile", default: "pixel_6" }
+      ram: { description: "RAM MB (Android)", default: "4096" }
+      cores: { description: "CPU cores (Android)", default: "2" }
+permissions:
+  contents: read
+concurrency:
+  group: victos-session
+  cancel-in-progress: false
+jobs:
+  android:
+    if: ${{ inputs.os == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+      - name: Mask session token
+        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Install viewer stack
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y xvfb x11vnc novnc websockify scrcpy
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared && sudo mv cloudflared /usr/local/bin/
+      - name: Run Android emulator session
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          SESSION_MINUTES: ${{ inputs.minutes }}
+          VNC_PORT: ${{ inputs.vnc_port }}
+          TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+        with:
+          api-level: ${{ inputs.api_level }}
+          arch: x86_64
+          target: ${{ inputs.target }}
+          profile: ${{ inputs.profile }}
+          cores: ${{ inputs.cores }}
+          disk-size: 8192M
+          ram-size: ${{ inputs.ram }}M
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -gpu swiftshader_indirect -no-boot-anim
+          script: bash scripts/android.sh
+
+  linux:
+    if: ${{ inputs.os == 'linux' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+      - name: Mask session token
+        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Run Linux desktop session
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          SESSION_MINUTES: ${{ inputs.minutes }}
+          VNC_PORT: ${{ inputs.vnc_port }}
+          TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+        run: bash scripts/linux.sh
+
+  windows:
+    if: ${{ inputs.os == 'windows' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+      - name: Mask session token
+        shell: bash
+        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Run Windows RDP session
+        shell: pwsh
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          SESSION_MINUTES: ${{ inputs.minutes }}
+          VNC_PORT: ${{ inputs.vnc_port }}
+          TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+        run: ./scripts/windows.ps1
+
+  macos:
+    if: ${{ inputs.os == 'macos' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v5
+      - name: Mask session token
+        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Run macOS session
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          SESSION_MINUTES: ${{ inputs.minutes }}
+          VNC_PORT: ${{ inputs.vnc_port }}
+          TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+        run: bash scripts/macos.sh
