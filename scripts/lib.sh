@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fungsi bersama untuk android.sh, linux.sh, macos.sh (di-source). Butuh: curl, jq, python3.
+# Fungsi bersama untuk android.sh dan linux.sh (di-source). Butuh: curl, jq, python3.
 BORE_TAG="v0.5.1"
 MIN="${SESSION_MINUTES:-300}"; [ "$MIN" -gt 340 ] && MIN=340
 BASE="${CALLBACK_URL%/callback}"
@@ -100,46 +100,11 @@ start_bore() {
   if [ "$ok" = 0 ]; then
     if ssh_once serveo.net 'serveo\.net:[0-9]+' -R "$((20000 + RANDOM % 40000)):127.0.0.1:$lp" serveo.net; then
       BHOST="serveo.net"; BPORT=$(grep -oE 'serveo\.net:[0-9]+' /tmp/bore.log | head -1 | cut -d: -f2); ok=1
-    elif ssh_once pinggy 'tcp://[a-z0-9.-]+:[0-9]+' -tt -p 443 -R "0:127.0.0.1:$lp" tcp@a.pinggy.io; then
-      hp=$(grep -oE 'tcp://[a-z0-9.-]+:[0-9]+' /tmp/bore.log | head -1 | sed 's#tcp://##')
-      BHOST="${hp%%:*}"; BPORT="${hp##*:}"; ok=1
     fi
   fi
   [ "$ok" = 1 ] || return 1
   BIP=$(python3 -c "import socket;print(socket.gethostbyname('$BHOST'))" 2>/dev/null || true)
   [ -n "$BPORT" ]
-}
-
-# start_web PORT_VNC: noVNC + websockify + cloudflared untuk layar di browser. Hasil: variabel WEBURL.
-# Dipakai macOS. (Linux dan Android memakai alur yang sama di skripnya sendiri.)
-WEBLOG=""
-start_web() {
-  local vp="${1:-5900}" i cf
-  WEBURL=""; WEBLOG=""
-  if ! python3 -c 'import websockify' 2>/dev/null; then
-    pip3 install --quiet --break-system-packages websockify >/dev/null 2>&1 || pip3 install --quiet --user websockify >/dev/null 2>&1 \
-      || python3 -m pip install --quiet --break-system-packages websockify >/dev/null 2>&1
-  fi
-  python3 -c 'import websockify' 2>/dev/null || { WEBLOG="websockify gagal dipasang; "; return 1; }
-  mkdir -p "$HOME/novnc"
-  curl -fsSL https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz | tar xz -C "$HOME/novnc" --strip-components=1 || { WEBLOG="noVNC gagal diunduh; "; return 1; }
-  ln -sf vnc.html "$HOME/novnc/index.html"
-  nohup python3 -m websockify --heartbeat 25 --web="$HOME/novnc" 6080 "127.0.0.1:$vp" >/tmp/ws.log 2>&1 &
-  for i in $(seq 1 15); do nc -z 127.0.0.1 6080 2>/dev/null && break; sleep 1; done
-  nc -z 127.0.0.1 6080 2>/dev/null || { WEBLOG="websockify tidak aktif: $(tail -c 80 /tmp/ws.log | tr '\n' ' '); "; return 1; }
-  case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) cf="cloudflared-darwin-arm64.tgz" ;;
-    Darwin-x86_64) cf="cloudflared-darwin-amd64.tgz" ;;
-    *) WEBLOG="OS tidak didukung; "; return 1 ;;
-  esac
-  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/$cf" | tar xz -C "$HOME/novnc" || { WEBLOG="cloudflared gagal diunduh; "; return 1; }
-  nohup "$HOME/novnc/cloudflared" tunnel --no-autoupdate --url http://localhost:6080 >/tmp/cf.log 2>&1 &
-  for i in $(seq 1 40); do
-    WEBURL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf.log | head -1)
-    [ -n "$WEBURL" ] && return 0; sleep 2
-  done
-  WEBLOG="cloudflared tidak memberi URL; "
-  return 1
 }
 
 # conn_json PROTO USER PASSWORD -> objek koneksi untuk panel.
