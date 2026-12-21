@@ -11,9 +11,42 @@ Xvfb :99 -screen 0 1080x2400x24 >/dev/null 2>&1 &
 sleep 2
 adb wait-for-device
 
+
+# Backup dan restore penyimpanan bersama perangkat (/sdcard). Data aplikasi tidak ikut karena butuh root.
+ANDROID_DIRS=(DCIM Pictures Download Documents Music Movies)
+android_fp() {
+  adb shell 'find /sdcard/DCIM /sdcard/Pictures /sdcard/Download /sdcard/Documents /sdcard/Music /sdcard/Movies -type f 2>/dev/null | while read f; do stat -c "%n %s %Y" "$f"; done' 2>/dev/null | tr -d '\r' | sort | sha256sum | cut -d' ' -f1
+}
+android_data_restore() {
+  [ "$BACKUP" = 1 ] || return 0
+  local d rc
+  data_fetch; rc=$?
+  [ "$rc" = 0 ] || return 0
+  for d in "${ANDROID_DIRS[@]}"; do
+    [ -d "/tmp/victos-restore/$d" ] && { adb shell mkdir -p "/sdcard/$d"; adb push "/tmp/victos-restore/$d/." "/sdcard/$d/" >/dev/null 2>&1; }
+  done
+  adb shell am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///sdcard >/dev/null 2>&1
+  DATALOG="data dipulihkan ($(du -sh /tmp/victos-restore | cut -f1))"
+  rm -rf /tmp/victos-restore
+}
+android_data_backup() {
+  [ "$BACKUP" = 1 ] || return 0
+  local fp d stage=/tmp/victos-stage
+  fp=$(android_fp)
+  if [ "${1:-}" != force ] && [ "$fp" = "$(cat "$DATA_FP_FILE" 2>/dev/null)" ]; then return 0; fi
+  rm -rf "$stage"; mkdir -p "$stage"
+  for d in "${ANDROID_DIRS[@]}"; do adb pull "/sdcard/$d" "$stage/" >/dev/null 2>&1; done
+  rm -f "$stage/Pictures/VictOS.jpg"
+  data_push "$stage" && echo "$fp" >"$DATA_FP_FILE"
+  rm -rf "$stage"
+}
+
+adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' 2>/dev/null
+android_data_restore   # pulihkan data tersimpan sebelum sesi dinyatakan siap
+
 # Wallpaper VictOS (best effort, tidak menggagalkan sesi): buka gambar lewat intent,
 # lalu tekan tombol "Set wallpaper" lewat uiautomator.
-set_android_wallpaper() {
+set_android_wallpaper_ui() {
   local img="$ASSETS/victos-mobile.jpg"
   [ -f "$img" ] || return 1
   adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' 2>/dev/null
@@ -44,7 +77,61 @@ PY
   done
   adb shell input keyevent 3 >/dev/null 2>&1
 }
-set_android_wallpaper || true
+# Jalur utama: bangun APK kecil di runner yang memanggil WallpaperManager (tanpa root, tanpa menekan tombol).
+WPLOG=""
+set_android_wallpaper() {
+  local img="$ASSETS/victos-mobile.jpg" sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}" bt pf jar W=/tmp/wpapk
+  [ -f "$img" ] || { WPLOG="aset wallpaper tidak ada"; return 1; }
+  bt=$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -1)
+  pf=$(ls -d "$sdk"/platforms/android-* 2>/dev/null | sort -V | tail -1); jar="$pf/android.jar"
+  { [ -x "$bt/aapt2" ] && [ -f "$jar" ] && command -v javac >/dev/null; } || { WPLOG="build-tools/JDK tidak ada"; return 1; }
+  rm -rf "$W"; mkdir -p "$W/src/com/victos/wp" "$W/res/raw" "$W/gen" "$W/cls" "$W/dex"
+  cp "$img" "$W/res/raw/wallpaper.jpg"
+  cat >"$W/AndroidManifest.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.victos.wp">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33"/>
+  <uses-permission android:name="android.permission.SET_WALLPAPER"/>
+  <application android:label="VictOS Wallpaper">
+    <activity android:name=".Main" android:exported="true" android:theme="@android:style/Theme.NoDisplay">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>
+XML
+  cat >"$W/src/com/victos/wp/Main.java" <<'JAVA'
+package com.victos.wp;
+import android.app.Activity;
+import android.app.WallpaperManager;
+import android.os.Bundle;
+public class Main extends Activity {
+  @Override protected void onCreate(Bundle b) {
+    super.onCreate(b);
+    try {
+      WallpaperManager.getInstance(this).setStream(getResources().openRawResource(R.raw.wallpaper), null, true,
+        WallpaperManager.FLAG_SYSTEM | WallpaperManager.FLAG_LOCK);
+    } catch (Exception e) { android.util.Log.e("VictOS", "wallpaper", e); }
+    finish();
+  }
+}
+JAVA
+  ( set -e
+    "$bt/aapt2" compile --dir "$W/res" -o "$W/res.zip"
+    "$bt/aapt2" link -o "$W/base.apk" -I "$jar" --manifest "$W/AndroidManifest.xml" --java "$W/gen" "$W/res.zip"
+    javac --release 8 -classpath "$jar" -d "$W/cls" "$W/gen/com/victos/wp/R.java" "$W/src/com/victos/wp/Main.java"
+    "$bt/d8" --lib "$jar" --output "$W/dex" $(find "$W/cls" -name '*.class')
+    (cd "$W/dex" && zip -q -u ../base.apk classes.dex)
+    "$bt/zipalign" -f 4 "$W/base.apk" "$W/aligned.apk"
+    keytool -genkeypair -keystore "$W/ks.jks" -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=VictOS" >/dev/null 2>&1
+    "$bt/apksigner" sign --ks "$W/ks.jks" --ks-pass pass:android --key-pass pass:android "$W/aligned.apk"
+  ) >"$W/build.log" 2>&1 || { WPLOG="build APK gagal: $(tail -1 "$W/build.log" | cut -c1-80)"; return 1; }
+  adb install -r -g "$W/aligned.apk" >"$W/install.log" 2>&1 || { WPLOG="install gagal: $(tail -1 "$W/install.log" | cut -c1-80)"; return 1; }
+  adb shell am start -n com.victos.wp/.Main >/dev/null 2>&1
+  sleep 4; adb shell input keyevent 3 >/dev/null 2>&1
+  WPLOG="wallpaper terpasang lewat APK"
+}
+diag_extra() { echo "wallpaper: ${WPLOG:-?}"; }
+set_android_wallpaper || set_android_wallpaper_ui || true
 scrcpy --no-audio --max-fps 30 -b 6M --window-borderless >/tmp/scrcpy.log 2>&1 &
 sleep 3
 x11vnc -storepasswd "$PW" /tmp/vncpass >/dev/null 2>&1
@@ -75,6 +162,7 @@ declare -A KC=([back]=4 [home]=3 [recents]=187 [vol_up]=24 [vol_down]=25 [power]
 LOOPN=0; post_log
 while [ "$(date +%s)" -lt "$EXPIRES" ]; do
   LOOPN=$((LOOPN+1)); [ $((LOOPN % 15)) -eq 0 ] && post_log
+  [ $((LOOPN % 150)) -eq 0 ] && android_data_backup
   # bore putus -> sambung ulang (port bisa berubah) dan kabari panel
   if [ "$WATCH" = 1 ] && ! bore_alive; then
     start_bore 5900 "${VNC_PORT:-0}" && post "$(jq -nc --argjson c "$(conn_json vnc "" "$PW")" '{conn:$c}')"
@@ -94,4 +182,6 @@ while [ "$(date +%s)" -lt "$EXPIRES" ]; do
   done < <(jq -c '.cmds[]?' <<<"$RESP")
   sleep 2
 done
+android_data_backup force
+post_log
 post '{"status":"ended"}'
