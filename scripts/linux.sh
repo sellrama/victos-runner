@@ -2,6 +2,8 @@
 # VictOS - Linux: desktop XFCE di Xvfb -> x11vnc (password) -> noVNC + Cloudflared (browser) dan bore.pub (aplikasi VNC).
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
+linux_data_sources
+linux_data_restore   # data tersimpan dari panel dipulihkan sebelum sesi dinyatakan siap
 
 PW=$(gen_pw); echo "::add-mask::$PW"
 sudo apt-get update -y
@@ -59,9 +61,12 @@ echo "Session ready"
 LOOPN=0; post_log
 while [ "$(date +%s)" -lt "$EXPIRES" ]; do
   LOOPN=$((LOOPN+1)); [ $((LOOPN % 6)) -eq 0 ] && post_log
+  [ $((LOOPN % 60)) -eq 0 ] && linux_data_backup
   if [ "$WATCH" = 1 ] && ! bore_alive; then
     start_bore 5900 "${VNC_PORT:-0}" && post "$(jq -nc --argjson c "$(conn_json vnc "" "$PW")" '{conn:$c}')"
   fi
   sleep 5
 done
+linux_data_backup force
+post_log
 post '{"status":"ended"}'
