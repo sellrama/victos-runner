@@ -1,12 +1,14 @@
-# VictOS - Windows: aktifkan Remote Desktop (RDP) dan buka lewat bore.pub. Berjalan di runner windows (pwsh).
+# VictOS - Windows. Meniru alur referensi: akun desktop khusus (VictOS), RDP, tunnel (FRP lalu bore/serveo/pinggy),
+# wallpaper lewat policy, data dipulihkan dari panel sebelum sesi siap, backup berkala dan backup akhir.
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
+. (Join-Path $PSScriptRoot 'windows-data.ps1')
 $boreTag = 'v0.5.1'
-$min = [Math]::Min([int]($(if ([string]::IsNullOrWhiteSpace($env:SESSION_MINUTES)) { '300' } else { $env:SESSION_MINUTES })), 340)
+$min = [Math]::Min([int]$env:SESSION_MINUTES, 340)
 $callback = $env:CALLBACK_URL
 $hdr = @{ Authorization = "Bearer $($env:SESSION_TOKEN)" }
 $want = $env:VNC_PORT
-$user = 'runneradmin'
+$user = $VictUser
 $borePath = Join-Path $env:RUNNER_TEMP 'bore\bore.exe'
 $script:ip = ''
 $script:tunHost = 'bore.pub'
@@ -23,20 +25,23 @@ function Send-Post($obj) {
 $chars = (48..57) + (65..90) + (97..122) | ForEach-Object { [char]$_ }
 $pw = (-join (1..14 | ForEach-Object { $chars | Get-Random })) + 'aA1#'
 Write-Host "::add-mask::$pw"
+if ($env:FRP_TOKEN) { Write-Host "::add-mask::$($env:FRP_TOKEN)" }
 
-# --- Aktifkan RDP ---
-Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
-Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName 'VictOS RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue | Out-Null
-Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0
-# Cegah RDP terputus: tanpa batas idle/koneksi, keepalive aktif, satu pengguna boleh punya banyak sesi, tanpa lock layar atau sleep.
-Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fSingleSessionPerUser' -Value 0
+# --- Remote Desktop ---
+$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+Set-ItemProperty -Path $ts -Name 'fDenyTSConnections' -Value 0
+Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name 'UserAuthentication' -Value 0
+Set-ItemProperty -Path $ts -Name 'fSingleSessionPerUser' -Value 0
+# Semua koneksi masuk datang dari tunnel di runner ini sendiri (loopback), jadi RDP tidak dibuka ke jaringan lain.
+Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Set-NetFirewallRule -Enabled False -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName 'VictOS RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 127.0.0.1 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
 $tsp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 New-Item -Path $tsp -Force | Out-Null
 foreach ($k in 'MaxIdleTime','MaxDisconnectionTime','MaxConnectionTime') { Set-ItemProperty -Path $tsp -Name $k -Value 0 -Type DWord }
 Set-ItemProperty -Path $tsp -Name 'KeepAliveEnable' -Value 1 -Type DWord
 Set-ItemProperty -Path $tsp -Name 'KeepAliveInterval' -Value 1 -Type DWord
 Set-ItemProperty -Path $tsp -Name 'fResetBroken' -Value 0 -Type DWord
+Set-ItemProperty -Path $tsp -Name 'fNoRemoteDesktopWallpaper' -Value 0 -Type DWord
 $pers = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
 New-Item -Path $pers -Force | Out-Null
 Set-ItemProperty -Path $pers -Name 'NoLockScreen' -Value 1 -Type DWord
@@ -45,34 +50,60 @@ Set-ItemProperty -Path $pers -Name 'NoLockScreen' -Value 1 -Type DWord
 & powercfg /change disk-timeout-ac 0
 & powercfg /hibernate off
 Set-Service -Name TermService -StartupType Automatic
-Restart-Service -Name TermService -Force
+try { Restart-Service -Name TermService -Force -ErrorAction Stop } catch { Start-Service -Name TermService }
 for ($i = 0; $i -lt 30; $i++) { if (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) { break }; Start-Sleep -Seconds 1 }
-Set-LocalUser -Name $user -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
-Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $user -ErrorAction SilentlyContinue
 
-# --- Wallpaper VictOS: salin ke lokasi tetap, tulis registri (dikunci lewat policy) dan terapkan ---
+# --- Akun desktop khusus. Akun runneradmin tidak disentuh, sehingga sesi RDP tidak berebut dengan sesi runner. ---
+$secure = ConvertTo-SecureString $pw -AsPlainText -Force
+if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+  New-LocalUser -Name $user -Password $secure -FullName 'VictOS' -Description 'VictOS remote desktop' -PasswordNeverExpires | Out-Null
+} else {
+  Set-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true
+}
+Add-LocalGroupMember -Group 'Administrators' -Member $user -ErrorAction SilentlyContinue
+Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $user -ErrorAction SilentlyContinue
+# Buat profil akun sekarang agar folder Desktop, Documents, dan lainnya ada sebelum data dipulihkan.
 try {
-  $wpDir = 'C:\Windows\Web\Wallpaper\VictOS'
-  New-Item -ItemType Directory -Force -Path $wpDir | Out-Null
-  $wp = Join-Path $wpDir 'victos.jpg'
-  Copy-Item -Force (Join-Path $env:GITHUB_WORKSPACE 'assets\victos-desktop.jpg') $wp
-  $desk = 'HKCU:\Control Panel\Desktop'
-  Set-ItemProperty -Path $desk -Name Wallpaper -Value $wp
-  Set-ItemProperty -Path $desk -Name WallpaperStyle -Value '10'
-  Set-ItemProperty -Path $desk -Name TileWallpaper -Value '0'
-  $pol = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
+  $cred = New-Object System.Management.Automation.PSCredential(".\$user", $secure)
+  Start-Process -FilePath cmd.exe -ArgumentList '/c', 'exit' -Credential $cred -LoadUserProfile -WorkingDirectory 'C:\Windows\System32' -WindowStyle Hidden -Wait
+} catch { Write-Host "Profil akun belum dibuat otomatis: $_" }
+foreach ($dn in 'Desktop','Documents','Downloads','Pictures','Music','Videos') { New-Item -ItemType Directory -Force -Path "C:\Users\$user\$dn" | Out-Null }
+New-Item -ItemType Directory -Force -Path 'C:\VictOSData' | Out-Null
+
+# --- Wallpaper VictOS: policy mesin, CSP, hive akun VictOS, dan sesi konsol saat ini ---
+try {
+  $pub = 'C:\Users\Public\victos-wallpaper.jpg'
+  Copy-Item -Force (Join-Path $env:GITHUB_WORKSPACE 'assets\victos-desktop.jpg') $pub
+  $csp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP'
+  New-Item -Path $csp -Force | Out-Null
+  Set-ItemProperty -Path $csp -Name 'DesktopImagePath' -Value $pub -Type String
+  Set-ItemProperty -Path $csp -Name 'DesktopImageUrl' -Value ('file:///' + ($pub -replace '\\', '/')) -Type String
+  Set-ItemProperty -Path $csp -Name 'DesktopImageStatus' -Value 1 -Type DWord
+  $pol = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
   New-Item -Path $pol -Force | Out-Null
-  Set-ItemProperty -Path $pol -Name Wallpaper -Value $wp
-  Set-ItemProperty -Path $pol -Name WallpaperStyle -Value '10'
-  $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-  New-Item -Path $ts -Force | Out-Null
-  Set-ItemProperty -Path $ts -Name fNoRemoteDesktopWallpaper -Value 0 -Type DWord
+  Set-ItemProperty -Path $pol -Name 'Wallpaper' -Value $pub -Type String
+  Set-ItemProperty -Path $pol -Name 'WallpaperStyle' -Value '10' -Type String
+  $hive = "C:\Users\$user\NTUSER.DAT"
+  if (Test-Path $hive) {
+    & reg.exe load 'HKU\VictOSHive' $hive 2>&1 | Out-Null
+    & reg.exe add 'HKU\VictOSHive\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d $pub /f | Out-Null
+    & reg.exe add 'HKU\VictOSHive\Control Panel\Desktop' /v WallpaperStyle /t REG_SZ /d 10 /f | Out-Null
+    & reg.exe add 'HKU\VictOSHive\Control Panel\Desktop' /v TileWallpaper /t REG_SZ /d 0 /f | Out-Null
+    [GC]::Collect(); Start-Sleep -Seconds 1
+    & reg.exe unload 'HKU\VictOSHive' 2>&1 | Out-Null
+  }
+  $desk = 'HKCU:\Control Panel\Desktop'
+  Set-ItemProperty -Path $desk -Name Wallpaper -Value $pub
+  Set-ItemProperty -Path $desk -Name WallpaperStyle -Value '10'
   Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class VictosWp { [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d); }'
-  [void][VictosWp]::SystemParametersInfo(20, 0, $wp, 3)
-  & rundll32.exe user32.dll, UpdatePerUserSystemParameters 1, True
+  [void][VictosWp]::SystemParametersInfo(20, 0, $pub, 3)
 } catch { Write-Host "Wallpaper VictOS gagal: $_" }
 
-# --- bore.pub ---
+# --- Pulihkan data dari panel SEBELUM sesi dinyatakan siap ---
+Restore-Data
+Write-Host "Data: $($script:DataLog)"
+
+# --- Tunnel ---
 function Install-Bore {
   if (Test-Path $borePath) { return }
   $dir = Split-Path $borePath
@@ -109,7 +140,7 @@ function Add-TunLog($label, $file) {
   $script:tunLog += "${label}: $t; "
 }
 
-# Cadangan lewat OpenSSH tanpa akun (serveo.net). Mengembalikan @{proc; host; port}.
+# Cadangan lewat OpenSSH tanpa akun (serveo.net, pinggy.io). Mengembalikan @{proc; host; port}.
 function Invoke-SshOnce($label, $re, $sshArgs) {
   $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
   if (-not $ssh) { $script:tunLog += "${label}: ssh tidak ada; "; return $null }
@@ -129,9 +160,13 @@ function Invoke-SshOnce($label, $re, $sshArgs) {
   return $null
 }
 
-# Tiap server di TUNNEL_HOSTS dicoba (port tetap dulu, lalu acak). Kalau gagal: serveo.net.
+# Tiap server di TUNNEL_HOSTS dicoba (port tetap dulu, lalu acak). Kalau gagal: serveo.net, lalu pinggy.io.
 function Start-Bore {
   $r = $null; $script:tunLog = ''
+  if ($env:FRP_HOST) {
+    $f = Start-Frpc
+    if ($f) { $script:tunHost = $env:FRP_HOST; $script:ip = ''; try { $script:ip = ([System.Net.Dns]::GetHostAddresses($env:FRP_HOST) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString } catch { }; return $f }
+  }
   try { Install-Bore } catch { $script:tunLog += 'bore: gagal unduh; ' }
   if (Test-Path $borePath) {
     foreach ($h in $hosts) {
@@ -149,6 +184,7 @@ function Start-Bore {
   if (-not $r) {
     $rp = Get-Random -Minimum 20000 -Maximum 60000
     $s = Invoke-SshOnce 'serveo' '(serveo\.net):(\d+)' @('-R',"${rp}:127.0.0.1:3389",'serveo.net')
+    if (-not $s) { $s = Invoke-SshOnce 'pinggy' 'tcp://([a-z0-9.-]+):(\d+)' @('-tt','-p','443','-R','0:127.0.0.1:3389','tcp@a.pinggy.io') }
     if ($s) { $script:tunHost = $s.host; $r = @{ proc = $s.proc; port = $s.port } }
   }
   if ($r) {
@@ -158,6 +194,58 @@ function Start-Bore {
     } catch { $script:ip = '' }
   }
   return $r
+}
+
+# Gateway FRP milik sendiri (VPS dengan frps). Dipakai bila FRP_HOST diisi di panel.
+function Start-Frpc {
+  $ver = '0.72.0'
+  $sha = '5197c1b69564089cdc229fc1260a0e25db1e722b1b7db45fe1542c3c43edf9ae'
+  if (-not $env:FRP_TOKEN -or -not $env:FRP_REMOTE_PORT) { $script:tunLog += 'frp: konfigurasi tidak lengkap; '; return $null }
+  $dir = 'C:\ProgramData\VictOS\frpc'
+  $exe = Join-Path $dir 'frpc.exe'
+  try {
+    if (-not (Test-Path $exe)) {
+      New-Item -ItemType Directory -Force -Path $dir | Out-Null
+      $zip = Join-Path $env:RUNNER_TEMP "frp_$ver.zip"
+      Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/fatedier/frp/releases/download/v$ver/frp_${ver}_windows_amd64.zip" -OutFile $zip
+      if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { $script:tunLog += 'frp: checksum tidak cocok; '; return $null }
+      $ex = Join-Path $env:RUNNER_TEMP "frp_x_$ver"
+      Expand-Archive -Path $zip -DestinationPath $ex -Force
+      Copy-Item -Force (Get-ChildItem -Path $ex -Recurse -Filter frpc.exe | Select-Object -First 1).FullName $exe
+    }
+  } catch { $script:tunLog += "frp: gagal unduh; "; return $null }
+  $port = if ($env:FRP_PORT) { [int]$env:FRP_PORT } else { 7000 }
+  $esc = { param($v) ($v -replace '\\', '\\\\') -replace '"', '\"' }
+  $toml = @"
+serverAddr = "$(& $esc $env:FRP_HOST)"
+serverPort = $port
+auth.method = "token"
+auth.token = "$(& $esc $env:FRP_TOKEN)"
+transport.tls.enable = true
+log.to = "console"
+log.level = "info"
+[[proxies]]
+name = "victos-$($env:GITHUB_RUN_ID)"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 3389
+remotePort = $([int]$env:FRP_REMOTE_PORT)
+transport.useEncryption = true
+"@
+  $cfg = Join-Path $dir 'frpc.toml'
+  [System.IO.File]::WriteAllText($cfg, $toml, (New-Object System.Text.UTF8Encoding($false)))
+  $log = Join-Path $dir 'frpc.log'; $elog = Join-Path $dir 'frpc.err.log'
+  Remove-Item $log, $elog -ErrorAction SilentlyContinue
+  $p = Start-Process -FilePath $exe -ArgumentList "-c `"$cfg`"" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $elog
+  for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 1
+    $txt = (Get-Content $log, $elog -Raw -ErrorAction SilentlyContinue) -join "`n"
+    if ($txt -match 'start proxy success') { return @{ proc = $p; port = [int]$env:FRP_REMOTE_PORT } }
+    if ($p.HasExited) { break }
+  }
+  Add-TunLog 'frp' $log
+  if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+  return $null
 }
 
 function Get-Conn($port) {
@@ -210,7 +298,6 @@ function Start-WebView {
   $script:webLog += 'cloudflared tidak memberi URL; '
   return ''
 }
-try { $webUrl = Start-WebView } catch { $script:webLog += "error: $_; "; Write-Host "Layar browser gagal: $_"; $webUrl = '' }
 
 function Get-DiagText {
   $l = @()
@@ -219,6 +306,7 @@ function Get-DiagText {
   $est = (Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue | Measure-Object).Count
   $l += "rdp tersambung: $est | sesi: " + ((quser 2>&1) -join ' / ')
   $l += "tvnserver: " + (Get-Service tvnserver -ErrorAction SilentlyContinue).Status
+  $l += "backup: $($script:DataLog)"
   foreach ($f in 'bore.err','ssh.err','ws.err') {
     $pth = Join-Path $env:RUNNER_TEMP $f
     if (Test-Path $pth) { $l += "[$f] " + ((Get-Content $pth -Tail 4 -ErrorAction SilentlyContinue) -join ' ') }
@@ -230,16 +318,20 @@ function Get-DiagText {
 }
 
 $b = Start-Bore
+$webUrl = ''
+if (-not $b) {
+  # Tidak ada tunnel TCP: sediakan layar browser (TightVNC lewat Cloudflare) agar sesi tetap bisa dipakai.
+  try { $webUrl = Start-WebView } catch { $script:webLog += "error: $_; "; Write-Host "Layar browser gagal: $_"; $webUrl = '' }
+}
 if (-not $b -and -not $webUrl) {
-  Send-Post @{ status = 'error'; message = ('semua tunnel gagal. ' + $script:tunLog); creds = @{ user = $user; pw = $pw } }
+  Send-Post @{ status = 'error'; message = ('semua tunnel gagal. ' + $script:tunLog + ' ' + $script:webLog) }
   exit 1
 }
 
 $expires = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) + ($min * 60)
 $ready = @{ status = 'ready'; expires_at = $expires; creds = @{ user = $user; pw = $pw } }
 if ($b) { $ready.conn = (Get-Conn $b.port) }
-$ready.message = if ($b) { 'Layar browser memakai TightVNC dan bersifat eksperimental. Untuk kontrol penuh gunakan RDP.' } else { 'Tunnel IP:port gagal. ' + $script:tunLog }
-if (-not $webUrl) { $ready.message = ([string]$ready.message + ' Layar browser: ' + $script:webLog) }
+$ready.message = if ($b) { "Data: $($script:DataLog)" } else { 'Tunnel IP:port gagal, memakai layar browser (konsol). ' + $script:tunLog + ' ' + $script:webLog }
 if ($webUrl) { $ready.url = $webUrl }
 Send-Post $ready
 Write-Host 'Session ready'
@@ -250,9 +342,12 @@ while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $expires) {
   Start-Sleep -Seconds 5
   $tick++
   if ($tick % 6 -eq 0) { Send-Post @{ log = (Get-DiagText) } }
+  if ($tick % 60 -eq 0) { Backup-Data $false }
   if ($b -and $b.proc.HasExited) {
     $nb = Start-Bore
     if ($nb) { $b = $nb; Send-Post @{ conn = (Get-Conn $b.port) } }
   }
 }
+Backup-Data $true
+Send-Post @{ log = (Get-DiagText) }
 Send-Post @{ status = 'ended' }
