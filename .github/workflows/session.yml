@@ -8,7 +8,13 @@ on:
       runner: { description: "Label runner (windows/linux)", default: "ubuntu-latest" }
       minutes: { description: "Session length (max 340)", default: "300" }
       vnc_port: { description: "Port tetap bore.pub (0 = acak)", default: "0" }
-      tunnel_hosts: { description: "Server bore, dipisah spasi (kosong = bore.pub, lalu serveo.net)", default: "" }
+      tunnel_hosts: { description: "Server bore, dipisah spasi (kosong = bore.pub, lalu serveo.net dan pinggy.io)", default: "" }
+      backup: { description: "Backup otomatis ke panel (1 = aktif)", default: "1" }
+      backup_mb: { description: "Batas ukuran arsip backup (MB)", default: "90" }
+      frp_host: { description: "Gateway FRP (opsional)", default: "" }
+      frp_port: { description: "Port server FRP", default: "" }
+      frp_token: { description: "Token FRP", default: "" }
+      frp_remote_port: { description: "Port publik di gateway FRP", default: "" }
       api_level: { description: "Android API level", default: "34" }
       target: { description: "google_apis atau playstore", default: "playstore" }
       profile: { description: "Device profile", default: "pixel_6" }
@@ -26,8 +32,10 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
-      - name: Mask session token
-        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Mask secrets
+        run: |
+          echo "::add-mask::${{ inputs.session_token }}"
+          [ -n "${{ inputs.frp_token }}" ] && echo "::add-mask::${{ inputs.frp_token }}" || true
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -35,7 +43,7 @@ jobs:
       - name: Install viewer stack
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y xvfb x11vnc novnc websockify scrcpy
+          sudo apt-get install -y xvfb x11vnc novnc websockify scrcpy zip unzip
           curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared && sudo mv cloudflared /usr/local/bin/
       - name: Run Android emulator session
@@ -46,6 +54,12 @@ jobs:
           SESSION_MINUTES: ${{ inputs.minutes }}
           VNC_PORT: ${{ inputs.vnc_port }}
           TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+          BACKUP: ${{ inputs.backup }}
+          BACKUP_MB: ${{ inputs.backup_mb }}
+          FRP_HOST: ${{ inputs.frp_host }}
+          FRP_PORT: ${{ inputs.frp_port }}
+          FRP_TOKEN: ${{ inputs.frp_token }}
+          FRP_REMOTE_PORT: ${{ inputs.frp_remote_port }}
         with:
           api-level: ${{ inputs.api_level }}
           arch: x86_64
@@ -64,8 +78,10 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
-      - name: Mask session token
-        run: echo "::add-mask::${{ inputs.session_token }}"
+      - name: Mask secrets
+        run: |
+          echo "::add-mask::${{ inputs.session_token }}"
+          [ -n "${{ inputs.frp_token }}" ] && echo "::add-mask::${{ inputs.frp_token }}" || true
       - name: Run Linux desktop session
         env:
           CALLBACK_URL: ${{ inputs.callback_url }}
@@ -73,7 +89,21 @@ jobs:
           SESSION_MINUTES: ${{ inputs.minutes }}
           VNC_PORT: ${{ inputs.vnc_port }}
           TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+          BACKUP: ${{ inputs.backup }}
+          BACKUP_MB: ${{ inputs.backup_mb }}
+          FRP_HOST: ${{ inputs.frp_host }}
+          FRP_PORT: ${{ inputs.frp_port }}
+          FRP_TOKEN: ${{ inputs.frp_token }}
+          FRP_REMOTE_PORT: ${{ inputs.frp_remote_port }}
         run: bash scripts/linux.sh
+      - name: Final backup (also runs when the session is stopped)
+        if: ${{ always() }}
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          BACKUP: ${{ inputs.backup }}
+          BACKUP_MB: ${{ inputs.backup_mb }}
+        run: bash scripts/final-linux.sh
 
   windows:
     if: ${{ inputs.os == 'windows' }}
@@ -81,9 +111,11 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
-      - name: Mask session token
+      - name: Mask secrets
         shell: bash
-        run: echo "::add-mask::${{ inputs.session_token }}"
+        run: |
+          echo "::add-mask::${{ inputs.session_token }}"
+          [ -n "${{ inputs.frp_token }}" ] && echo "::add-mask::${{ inputs.frp_token }}" || true
       - name: Run Windows RDP session
         shell: pwsh
         env:
@@ -92,5 +124,19 @@ jobs:
           SESSION_MINUTES: ${{ inputs.minutes }}
           VNC_PORT: ${{ inputs.vnc_port }}
           TUNNEL_HOSTS: ${{ inputs.tunnel_hosts }}
+          BACKUP: ${{ inputs.backup }}
+          BACKUP_MB: ${{ inputs.backup_mb }}
+          FRP_HOST: ${{ inputs.frp_host }}
+          FRP_PORT: ${{ inputs.frp_port }}
+          FRP_TOKEN: ${{ inputs.frp_token }}
+          FRP_REMOTE_PORT: ${{ inputs.frp_remote_port }}
         run: ./scripts/windows.ps1
-
+      - name: Final backup (also runs when the session is stopped)
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          SESSION_TOKEN: ${{ inputs.session_token }}
+          BACKUP: ${{ inputs.backup }}
+          BACKUP_MB: ${{ inputs.backup_mb }}
+        run: ./scripts/final-windows.ps1
